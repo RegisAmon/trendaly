@@ -1,96 +1,70 @@
 import { NextRequest, NextResponse } from "next/server";
-import { StyleTags, VintedItem } from "../../../types";
+import { put } from "@vercel/blob";
+import { SearchResult } from "../../../types";
 
-const VINTED_BASE = "https://www.vinted.fr/catalog";
-
-// Construire une query Vinted à partir des tags
-function buildVintedQuery(tags: StyleTags): string {
-  const parts: string[] = [];
-
-  if (tags.items.length > 0) {
-    parts.push(...tags.items.slice(0, 3));
-  }
-  if (tags.colors.length > 0) {
-    parts.push(...tags.colors.slice(0, 2));
-  }
-  if (tags.style.length > 0) {
-    parts.push(...tags.style.slice(0, 2));
-  }
-
-  return parts.slice(0, 6).join(" ");
-}
-
-// Fetch Vinted avec les bons headers
-async function fetchVinted(query: string): Promise<VintedItem[]> {
-  const url = `${VINTED_BASE}?q=${encodeURIComponent(query)}&order=recency`;
-
-    const response = await fetch(url, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "fr-FR,fr;q=0.9",
-        Referer: "https://www.vinted.fr/",
-      },
+// ─── Google Lens via SerpAPI ─────────────────────────────────────────────────
+async function fetchGoogleLens(imageUrl: string, serpApiKey: string): Promise<SearchResult> {
+  try {
+    const params = new URLSearchParams({
+      api_key: serpApiKey,
+      engine: "google_lens",
+      url: imageUrl,
+      num: "20",
     });
 
-  if (!response.ok) {
-    throw new Error(`Vinted fetch failed: ${response.status}`);
+    const res = await fetch(`https://serpapi.com/search.json?${params}`, {
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`SerpAPI ${res.status}`);
+
+    const data = await res.json();
+    const matches = data.visual_matches || [];
+
+    const items = matches.map((m: any) => ({
+      id: m.position || Math.random(),
+      title: m.title || "",
+      price: m.price?.value?.replace("*", "") || m.price?.extracted_value?.toString() || "?",
+      currency: m.price?.currency || "EUR",
+      url: m.link || "",
+      photo: m.thumbnail || m.image || "",
+      size: "",
+      brand: m.source || "",
+    }));
+
+    return { platform: "Google Lens", items };
+  } catch (e) {
+    console.error("[Lens] error:", e instanceof Error ? e.message : String(e));
+    return { platform: "Google Lens", items: [] };
   }
-
-  const html = await response.text();
-
-  // Extraire les données JSON embarquées (Vinted envoie du SSR avec JSON)
-  // Chercher le pattern "items":[ ... ] dans le HTML
-  const items: VintedItem[] = [];
-  const itemMatch = html.match(/"items":\s*\[([\s\S]*?)\]\s*,\s*"catalog"/);
-
-  if (itemMatch) {
-    try {
-      const itemsJson = `[${itemMatch[1]}]`;
-      const parsed = JSON.parse(itemsJson);
-
-      for (const item of parsed.slice(0, 20)) {
-        const photo =
-          item.photos?.[0]?.url || item.photo || item.images?.[0]?.url || "";
-        items.push({
-          id: item.id,
-          title: item.title || "Sans titre",
-          price: item.price?.toString() || "?",
-          currency: item.currency || "EUR",
-          url: `https://www.vinted.fr/items/${item.id}`,
-          photo: photo.replace(/\/[0-9]+_[0-9]+/, "/400_600"),
-          size: item.size || "",
-          brand: item.brand || "",
-        });
-      }
-    } catch {
-      // Parse failed, on retourne vide
-    }
-  }
-
-  return items;
 }
 
+// ─── Main ────────────────────────────────────────────────────────────────────
+// POST FormData (image file) → upload to Vercel Blob → SerpAPI Lens
 export async function POST(req: NextRequest) {
   try {
-    const { tags } = await req.json() as { tags: StyleTags };
+    const formData = await req.formData();
+    const image = formData.get("image") as File | null;
+    const serpApiKey = process.env.SERPAPI_API_KEY || "";
 
-    if (!tags) {
-      return NextResponse.json({ error: "No tags" }, { status: 400 });
+    if (!image) {
+      return NextResponse.json({ error: "Missing image" }, { status: 400 });
+    }
+    if (!serpApiKey) {
+      return NextResponse.json({ error: "Missing API key" }, { status: 500 });
     }
 
-    const query = buildVintedQuery(tags);
-    const items = await fetchVinted(query);
+    // 1. Upload image to Vercel Blob → get public URL
+    const blob = await put(image.name || `upload-${Date.now()}.jpg`, image, {
+      access: "public",
+      token: process.env.BLOB_READ_WRITE_TOKEN,
+    });
 
-    return NextResponse.json([
-      {
-        platform: "Vinted",
-        items,
-      },
-    ]);
+    // 2. Call Google Lens with the blob URL
+    const results = await fetchGoogleLens(blob.url, serpApiKey);
+
+    return NextResponse.json([results]);
   } catch (e) {
-    console.error("Search error:", e);
+    console.error("[Search] Error:", e);
     return NextResponse.json({ error: "Search failed" }, { status: 500 });
   }
 }
